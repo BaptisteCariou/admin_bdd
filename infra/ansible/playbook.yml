@@ -1,0 +1,105 @@
+---
+# =============================================================================
+# Section 4 - Playbook Ansible de déploiement automatisé du cluster TiDB HA
+# =============================================================================
+# Ce playbook provisionne un serveur Linux (Debian/Ubuntu) :
+#   1. Installe Docker Engine et le plugin Docker Compose
+#   2. Crée l'arborescence /opt/tidb-cluster et synchronise les configs + compose
+#   3. Démarre le cluster TiDB HA (3 PD, 3 TiKV, 2 TiDB, HAProxy, TiFlash, MinIO, Monitoring)
+#   4. Vérifie que le point d'entrée SQL (:4000) et l'API PD (:2379) répondent
+#   5. Programme un backup quotidien à chaud (BR -> MinIO S3) via cron à 02h00
+# =============================================================================
+
+- name: Déploiement du cluster TiDB HA + MinIO + Monitoring
+  hosts: tidb_hosts
+  become: true
+
+  tasks:
+    - name: Mise à jour du cache APT et installation des prérequis
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - cron
+        state: present
+        update_cache: true
+
+    - name: Vérification de la présence de Docker
+      ansible.builtin.command: docker --version
+      register: docker_check
+      changed_when: false
+      failed_when: false
+
+    - name: Installation de Docker (script officiel) si absent
+      ansible.builtin.shell: curl -fsSL https://get.docker.com | sh
+      when: docker_check.rc != 0
+
+    - name: Activation et démarrage du service Docker
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Ajout de l'utilisateur SSH au groupe docker
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: true
+
+    - name: Création du répertoire de déploiement
+      ansible.builtin.file:
+        path: "{{ project_dest_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: Copie du docker-compose.yml et des fichiers de configuration
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ project_dest_dir }}/"
+        owner: "{{ ansible_user }}"
+        mode: "0644"
+      loop:
+        - "../../02-cluster-ha/docker-compose.yml"
+        - "../../02-cluster-ha/config"
+
+    - name: Démarrage du cluster TiDB HA avec Docker Compose
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: "{{ project_dest_dir }}"
+      register: compose_up
+      changed_when: "'Started' in compose_up.stderr or 'Created' in compose_up.stderr"
+
+    - name: Attente de la disponibilité de l'API PD (port 2379)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:2379/pd/api/v1/health"
+        status_code: 200
+      register: pd_health
+      retries: 20
+      delay: 3
+      until: pd_health.status == 200
+
+    - name: Attente de l'ouverture du port SQL HAProxy (port 4000)
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 4000
+        timeout: 60
+
+    - name: Programmation d'un backup quotidien HOT (BR -> MinIO S3) à 02h00
+      ansible.builtin.cron:
+        name: "TiDB daily hot backup to MinIO S3"
+        minute: "0"
+        hour: "2"
+        user: root
+        job: >-
+          docker run --rm --network tidb-ha_tidb-net
+          -e AWS_ACCESS_KEY_ID={{ minio_user }}
+          -e AWS_SECRET_ACCESS_KEY={{ minio_password }}
+          pingcap/br:v8.5.0 /br backup full
+          --pd pd0:2379
+          --storage "s3://{{ minio_bucket }}/hot-$(date +\%Y\%m\%d-\%H\%M)"
+          --s3.endpoint http://minio:9000
+          --s3.provider minio
+          --send-credentials-to-tikv=true
+          >> /var/log/tidb-backup.log 2>&1

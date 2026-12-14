@@ -1,0 +1,22 @@
+# Section 2 - Prise en main : démarrage d'une seule instance TiDB (mode UniStore)
+# Ce mode embarque un moteur de stockage local afin de tester SQL et la connexion
+# sans déployer PD ni TiKV. Pour la haute disponibilité, voir ../02-cluster-ha/.
+
+services:
+  tidb-single:
+    image: pingcap/tidb:v8.5.0
+    container_name: tidb-single
+    ports:
+      - "4000:4000"   # Protocole MySQL (clients SQL, drivers Python)
+      - "10080:10080" # Port HTTP de statut / métriques / API interne
+    command:
+      - --store=unistore
+      - --path=/data/unistore
+      - --host=0.0.0.0
+      - --status=10080
+    volumes:
+      - tidb_single_data:/data/unistore
+    restart: unless-stopped
+
+volumes:
+  tidb_single_data:

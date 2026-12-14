@@ -1,0 +1,16 @@
+# Configuration TiKV adaptée à un cluster local Docker Desktop (WSL2)
+memory-usage-limit = "384MB"
+
+[storage.block-cache]
+capacity = "96MB"
+
+[rocksdb]
+max-background-jobs = 2
+
+[raftstore]
+# Délai réduit pour accélérer la détection de panne lors des tests de failover
+# (election timeout = 10 * 500ms = 5s > raft-store-max-leader-lease = 4s)
+raft-base-tick-interval = "500ms"
+raft-heartbeat-ticks = 2
+raft-election-timeout-ticks = 10
+raft-store-max-leader-lease = "4s"

@@ -1,0 +1,369 @@
+# Section 3 & 4 - Cluster TiDB Haute Disponibilité + MinIO (S3) + Observabilité
+# Topologie :
+#   - 3 nœuds PD (quorum Raft, métadonnées, TSO, TiDB Dashboard sur :2379/dashboard)
+#   - 3 nœuds TiKV (stockage distribué clé-valeur, 3 réplicas Raft)
+#   - 2 nœuds TiDB (couche SQL stateless) derrière HAProxy (:4000)
+#   - 1 nœud TiFlash (stockage colonnaire HTAP + recherche vectorielle HNSW)
+#   - MinIO S3 (:9000 API, :9001 Console) pour les backups Hot / Cold / Incrémentaux
+#   - Prometheus (:9090) + Grafana (:3000) pour la supervision
+#   - Backend FastAPI optionnel (profil "app", port :8000)
+
+name: tidb-ha
+
+networks:
+  tidb-net:
+    driver: bridge
+
+services:
+  # =========================================================================
+  # 1. Placement Driver (PD) - 3 nœuds pour le quorum Raft (tolère 1 panne)
+  # =========================================================================
+  pd0:
+    image: pingcap/pd:v8.5.0
+    container_name: pd0
+    hostname: pd0
+    restart: on-failure
+    cpus: 0.5
+    mem_limit: 192m
+    networks:
+      - tidb-net
+    ports:
+      - "2379:2379"   # API PD + TiDB Dashboard (http://localhost:2379/dashboard)
+    volumes:
+      - pd0_data:/data
+    command:
+      - --name=pd0
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd0:2379
+      - --advertise-peer-urls=http://pd0:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data/pd0
+
+  pd1:
+    image: pingcap/pd:v8.5.0
+    container_name: pd1
+    hostname: pd1
+    restart: on-failure
+    cpus: 0.5
+    mem_limit: 192m
+    networks:
+      - tidb-net
+    volumes:
+      - pd1_data:/data
+    command:
+      - --name=pd1
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd1:2379
+      - --advertise-peer-urls=http://pd1:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data/pd1
+
+  pd2:
+    image: pingcap/pd:v8.5.0
+    container_name: pd2
+    hostname: pd2
+    restart: on-failure
+    cpus: 0.5
+    mem_limit: 192m
+    networks:
+      - tidb-net
+    volumes:
+      - pd2_data:/data
+    command:
+      - --name=pd2
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd2:2379
+      - --advertise-peer-urls=http://pd2:2380
+      - --initial-cluster=pd0=http://pd0:2380,pd1=http://pd1:2380,pd2=http://pd2:2380
+      - --data-dir=/data/pd2
+
+  # =========================================================================
+  # 2. TiKV - 3 nœuds de stockage distribué (réplication Raft x3)
+  # =========================================================================
+  tikv0:
+    image: pingcap/tikv:v8.5.0
+    container_name: tikv0
+    hostname: tikv0
+    restart: on-failure
+    cpus: 1.0
+    mem_limit: 1200m
+    depends_on:
+      - pd0
+      - pd1
+      - pd2
+    networks:
+      - tidb-net
+    volumes:
+      - ./config/tikv.toml:/etc/tikv.toml:ro
+      - tikv0_data:/data
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv0:20160
+      - --status-addr=0.0.0.0:20180
+      - --advertise-status-addr=tikv0:20180
+      - --data-dir=/data/tikv0
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --config=/etc/tikv.toml
+
+  tikv1:
+    image: pingcap/tikv:v8.5.0
+    container_name: tikv1
+    hostname: tikv1
+    restart: on-failure
+    cpus: 1.0
+    mem_limit: 1200m
+    depends_on:
+      - pd0
+      - pd1
+      - pd2
+    networks:
+      - tidb-net
+    volumes:
+      - ./config/tikv.toml:/etc/tikv.toml:ro
+      - tikv1_data:/data
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv1:20160
+      - --status-addr=0.0.0.0:20180
+      - --advertise-status-addr=tikv1:20180
+      - --data-dir=/data/tikv1
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --config=/etc/tikv.toml
+
+  tikv2:
+    image: pingcap/tikv:v8.5.0
+    container_name: tikv2
+    hostname: tikv2
+    restart: on-failure
+    cpus: 1.0
+    mem_limit: 1200m
+    depends_on:
+      - pd0
+      - pd1
+      - pd2
+    networks:
+      - tidb-net
+    volumes:
+      - ./config/tikv.toml:/etc/tikv.toml:ro
+      - tikv2_data:/data
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv2:20160
+      - --status-addr=0.0.0.0:20180
+      - --advertise-status-addr=tikv2:20180
+      - --data-dir=/data/tikv2
+      - --pd=pd0:2379,pd1:2379,pd2:2379
+      - --config=/etc/tikv.toml
+
+  # =========================================================================
+  # 3. TiDB Server - 2 nœuds SQL stateless (HA de la couche applicative)
+  # =========================================================================
+  tidb0:
+    image: pingcap/tidb:v8.5.0
+    container_name: tidb0
+    hostname: tidb0
+    restart: on-failure
+    cpus: 1.0
+    mem_limit: 512m
+    depends_on:
+      - tikv0
+      - tikv1
+      - tikv2
+    networks:
+      - tidb-net
+    ports:
+      - "4001:4000"   # Accès direct à tidb0 (debug / démo)
+      - "10080:10080" # Statut HTTP / métriques tidb0
+    command:
+      - --store=tikv
+      - --path=pd0:2379,pd1:2379,pd2:2379
+      - --advertise-address=tidb0
+
+  tidb1:
+    image: pingcap/tidb:v8.5.0
+    container_name: tidb1
+    hostname: tidb1
+    restart: on-failure
+    cpus: 1.0
+    mem_limit: 512m
+    depends_on:
+      - tikv0
+      - tikv1
+      - tikv2
+    networks:
+      - tidb-net
+    ports:
+      - "4002:4000"   # Accès direct à tidb1 (debug / démo)
+      - "10081:10080" # Statut HTTP / métriques tidb1
+    command:
+      - --store=tikv
+      - --path=pd0:2379,pd1:2379,pd2:2379
+      - --advertise-address=tidb1
+
+  # =========================================================================
+  # 4. HAProxy - Point d'entrée unique (:4000) devant tidb0 et tidb1
+  # =========================================================================
+  haproxy:
+    image: haproxy:2.9-alpine
+    container_name: tidb-haproxy
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 64m
+    depends_on:
+      - tidb0
+      - tidb1
+    networks:
+      - tidb-net
+    ports:
+      - "4000:4000"   # Point d'entrée SQL équilibré (clients + backend)
+      - "8404:8404"   # Interface de stats HAProxy (http://localhost:8404/stats)
+    volumes:
+      - ./config/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+
+  # =========================================================================
+  # 5. TiFlash - Moteur colonnaire HTAP + Index Vectoriel HNSW (Sections 2 & 4)
+  # Démarrage à la demande : docker compose --profile analytics up -d
+  # =========================================================================
+  tiflash0:
+    profiles: ["analytics"]
+    image: pingcap/tiflash:v8.5.0
+    container_name: tiflash0
+    hostname: tiflash0
+    restart: on-failure
+    depends_on:
+      - pd0
+      - tikv0
+      - tidb0
+    networks:
+      - tidb-net
+    volumes:
+      - ./config/tiflash.toml:/tiflash.toml:ro
+      - ./config/tiflash-learner.toml:/tiflash-learner.toml:ro
+      - tiflash0_data:/data
+    command:
+      - --config=/tiflash.toml
+
+  # =========================================================================
+  # 6. MinIO - Stockage objet S3-compatible pour les backups (Section 3)
+  # =========================================================================
+  minio:
+    image: pgsty/minio:latest
+    container_name: tidb-minio
+    hostname: minio
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    networks:
+      - tidb-net
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # Console Web MinIO (http://localhost:9001)
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: tidb-minio-init
+    depends_on:
+      - minio
+    networks:
+      - tidb-net
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-tidb-backups}
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD; do
+        echo 'En attente de MinIO...';
+        sleep 2;
+      done;
+      mc mb --ignore-existing local/$$MINIO_BUCKET;
+      echo 'Bucket S3 prêt : '$$MINIO_BUCKET;
+      "
+
+  # =========================================================================
+  # 7. Observabilité - Prometheus & Grafana (Section 4)
+  # =========================================================================
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v2.55.1
+    container_name: tidb-prometheus
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    networks:
+      - tidb-net
+    ports:
+      - "9090:9090"   # UI Prometheus (http://localhost:9090)
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.3.0
+    container_name: tidb-grafana
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    depends_on:
+      - prometheus
+    networks:
+      - tidb-net
+    ports:
+      - "3000:3000"   # UI Grafana (http://localhost:3000, admin / admin)
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+
+  # =========================================================================
+  # 8. Backend FastAPI (Optionnel via : docker compose --profile app up -d)
+  # =========================================================================
+  backend:
+    profiles: ["app"]
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: tidb-backend
+    restart: unless-stopped
+    depends_on:
+      - haproxy
+    networks:
+      - tidb-net
+    ports:
+      - "8000:8000"   # API REST + Swagger UI (http://localhost:8000/docs)
+    environment:
+      TIDB_HOST: haproxy
+      TIDB_PORT: "4000"
+      TIDB_DATABASE: ${TIDB_DATABASE:-shop_db}
+      TIDB_APP_USER: ${TIDB_APP_USER:-app_backend}
+      TIDB_APP_PASSWORD: ${TIDB_APP_PASSWORD:-AppBackendPass2026!}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+volumes:
+  pd0_data:
+  pd1_data:
+  pd2_data:
+  tikv0_data:
+  tikv1_data:
+  tikv2_data:
+  tiflash0_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:

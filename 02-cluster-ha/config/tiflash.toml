@@ -1,0 +1,29 @@
+# Configuration TiFlash v8.5 (moteur colonnaire HTAP + recherche vectorielle HNSW)
+
+listen_host = "0.0.0.0"
+
+[logger]
+level = "info"
+log = "/data/logs/tiflash.log"
+errorlog = "/data/logs/tiflash_error.log"
+
+[status]
+metrics_port = 8234
+
+[raft]
+pd_addr = "pd0:2379,pd1:2379,pd2:2379"
+
+[flash]
+service_addr = "tiflash0:3930"
+
+[flash.proxy]
+config = "/tiflash-learner.toml"
+
+[storage]
+format_version = 5
+
+[storage.main]
+dir = ["/data/tiflash"]
+
+[storage.latest]
+dir = ["/data/tiflash"]
